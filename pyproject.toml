@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "maple-beacon"
+version = "0.1.0"
+description = "Cached, labelled AI insights on Canadian grant recipients for Maple Atlas"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.139,<1",
+    "httpx>=0.28,<1",
+    "openai>=1.99,<4",
+    "uvicorn[standard]>=0.50,<1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9,<10",
+]
+
+[project.scripts]
+beacon-pregenerate = "maple_beacon.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

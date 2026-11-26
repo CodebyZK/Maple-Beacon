@@ -1,93 +1,181 @@
-# Beacon
+# Maple Beacon
 
+Maple Beacon adds cached, clearly labelled AI insights to recipient profiles
+in Maple Atlas. For a grant recipient it produces:
 
+- a short summary of who the recipient is, from an OpenAI web search, with
+  sources;
+- likely reasons the recipient received its funding, based on the programs
+  and agreements in the government data;
+- for individuals, an estimated category (student, researcher, entrepreneur,
+  artist, farmer, other) with a confidence score;
+- for public companies, a ticker and, where the company files with the SEC,
+  annual revenue, net income and total assets from SEC EDGAR.
 
-## Getting started
+Each recipient is generated once and cached for everyone. Funding totals and
+charts come from the Maple Data API, not from the AI.
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+Current milestone: `v0.1.0`
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+## Rules Beacon enforces
 
-## Add your files
+The prompt asks for these rules, and `insight.apply_rules` enforces them on
+every response, whatever the model returns:
 
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+- **Individuals** get a web summary only when the model confirms that a cited
+  source matches their name, their city or province, and the funded
+  activity. Otherwise the summary and sources are removed, and only the
+  estimated category and grant-based insights remain.
+- Individuals never get company or financial data. Their business number is
+  never sent to the model (for people it belongs to their institution).
+- **Organizations** never get a person category. Without sources, identity,
+  ticker and financial claims are dropped.
+- Financial highlights without a source URL are dropped.
+- Every insight carries a label saying it is AI-generated and may be wrong.
 
+Batch pre-generation skips individuals unless `--include-people` is passed.
+
+## Architecture
+
+```text
+Atlas (browser)
+  | GET/POST /api/beacon/v1/insights/{recipient_id}
+  v
+Nginx -> Maple Beacon (127.0.0.1:8100)
+           |-- SQLite cache + generation log (/srv/maple-beacon/data)
+           |-- Maple Data API (127.0.0.1:8000): recipient facts
+           |-- OpenAI Responses API with web search
+           `-- SEC EDGAR XBRL API (optional)
 ```
-cd existing_repo
-git remote add origin https://git.zionkoudijs.com/studio-zk/maple/beacon.git
-git branch -M main
-git push -uf origin main
+
+```text
+src/maple_beacon/
+├── app.py       HTTP API, visitor hashing, rate limits
+├── service.py   cache-first orchestration
+├── insight.py   prompt, output schema, publication rules
+├── ledger.py    SEC EDGAR financials
+├── store.py     SQLite cache and generation log
+├── cli.py       beacon-pregenerate batch job
+└── config.py    environment settings
 ```
 
-## Integrate with your tools
+## API
 
-* [Set up project integrations](https://git.zionkoudijs.com/studio-zk/maple/beacon/-/settings/integrations)
+### `GET /v1/insights/{recipient_id}`
 
-## Collaborate with your team
+Returns the cached insight. `status` is `none`, `pending`, `ready` or
+`failed`. `canGenerate` says whether a visitor may request one now. `stale`
+is true for insights older than `BEACON_INSIGHT_MAX_AGE_DAYS` or made with an
+older prompt version.
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+### `POST /v1/insights/{recipient_id}`
 
-## Test and Deploy
+Starts a generation and returns `202` with `status: pending`. Atlas polls the
+`GET` endpoint until it is `ready` or `failed`. A fresh cached insight is
+returned with `200` and costs nothing. Returns `404` for an unknown recipient
+(without using any quota), `429` at a daily limit, and `503` when no OpenAI key
+is configured.
 
-Use the built-in continuous integration in GitLab.
+### `GET /health`
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+Reports whether generation is enabled and today's visitor generation count.
 
-***
+## Cost controls
 
-# Editing this README
+- One generation per recipient at a time; later visitors share the result.
+- `BEACON_DAILY_GENERATION_LIMIT` caps visitor generations per UTC day.
+- `BEACON_PER_CLIENT_DAILY_LIMIT` caps generations per visitor per day.
+  Visitors are identified by a salted, daily-rotating hash of the IP address
+  from Cloudflare's `CF-Connecting-IP` header. Raw IP addresses are never
+  stored.
+- Batch runs have their own cap (`--max-new`) and do not use up visitors'
+  allowance.
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+Also set a monthly spending limit on the OpenAI project that owns the key.
 
-## Suggestions for a good README
+## Development
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+pytest
+```
 
-## Name
-Choose a self-explaining name for your project.
+Tests use a fake OpenAI client and mocked HTTP; they never use the network or
+an API key.
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+## Deployment
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+On `zkserver`, next to the Data API:
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+```bash
+sudo install -d -o zkoudijs -g zkoudijs -m 0750 /srv/maple-beacon /srv/maple-beacon/data
+git clone https://git.zionkoudijs.com/studio-zk/maple/beacon.git /srv/maple-beacon/source
+python3 -m venv /srv/maple-beacon/.venv
+/srv/maple-beacon/.venv/bin/pip install -e /srv/maple-beacon/source
+install -m 0600 /srv/maple-beacon/source/.env.example /srv/maple-beacon/beacon.env
+# edit /srv/maple-beacon/beacon.env and add OPENAI_API_KEY
+```
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+`/etc/systemd/system/maple-beacon.service`:
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+```ini
+[Unit]
+Description=Maple Beacon
+After=network.target maple-data-api.service
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+[Service]
+User=zkoudijs
+EnvironmentFile=/srv/maple-beacon/beacon.env
+ExecStart=/srv/maple-beacon/.venv/bin/uvicorn maple_beacon.app:app --host 127.0.0.1 --port 8100 --workers 1
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/srv/maple-beacon/data
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+[Install]
+WantedBy=multi-user.target
+```
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+Run one worker: the cache lock and rate limits live in one SQLite database.
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+Add to the Atlas Nginx server block, before `location /api/`:
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+```nginx
+location /api/beacon/ {
+    proxy_pass http://127.0.0.1:8100/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header CF-Connecting-IP $http_cf_connecting_ip;
+    proxy_connect_timeout 5s;
+    proxy_read_timeout 30s;
+}
+```
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+Generation runs in the background, so the normal 30-second timeout is enough.
 
-## License
-For open source projects, say how it is licensed.
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now maple-beacon
+curl http://127.0.0.1:8100/health
+```
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+### Pre-generating top recipients
+
+```bash
+set -a; . /srv/maple-beacon/beacon.env; set +a
+/srv/maple-beacon/.venv/bin/beacon-pregenerate --top 100 --max-new 25
+```
+
+Run it after each quarterly dataset refresh, or from a systemd timer.
+
+## Data and licence
+
+Funding facts come from the Government of Canada
+[Proactive Disclosure - Grants and Contributions dataset](https://open.canada.ca/data/en/dataset/432527ab-7aac-45b5-81d6-7597107a7013),
+licensed under the Open Government Licence - Canada. Financial figures come
+from SEC EDGAR. AI summaries are generated with OpenAI and labelled as such.
+
+Project code is licensed under the MIT License.
