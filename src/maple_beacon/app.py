@@ -76,6 +76,10 @@ def build_beacon(settings: Settings) -> Beacon:
             web_search_tool=settings.openai_web_search_tool,
             ledger=ledger if ledger.enabled else None,
             fetch_page=lambda url: fetch_page_text(url, client=page_client),
+            search_context=settings.openai_search_context,
+            reasoning_effort=settings.openai_reasoning_effort,
+            max_output_tokens=settings.openai_max_output_tokens,
+            max_searches=settings.openai_max_searches,
         )
     return Beacon(
         store=Store(settings.database_path),
