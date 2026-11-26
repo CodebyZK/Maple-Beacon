@@ -23,6 +23,7 @@ from maple_beacon.insight import InsightGenerator
 from maple_beacon.ledger import Ledger
 from maple_beacon.service import Beacon, Limits
 from maple_beacon.store import Store
+from maple_beacon.verify import fetch_page_text
 
 LIMIT_MESSAGES = {
     "global_limit": "Beacon has reached today's limit for new summaries. Try again tomorrow.",
@@ -40,12 +41,20 @@ def _client_secret(directory: Path) -> bytes:
     return path.read_bytes()
 
 
-def client_address(request: Request) -> str:
-    """The visitor's IP. Cloudflare sets CF-Connecting-IP on every request."""
+def client_address(request: Request, trusted_proxies: frozenset[str]) -> str:
+    """The visitor's IP address.
+
+    Forwarded headers are believed only when the connection comes from a
+    trusted proxy (Nginx on the same host). Cloudflare sets CF-Connecting-IP
+    on every request it forwards; anything else could set it to any value.
+    """
+    peer = request.client.host if request.client else "unknown"
+    if peer not in trusted_proxies:
+        return peer
     forwarded = request.headers.get("cf-connecting-ip") or request.headers.get(
         "x-forwarded-for", ""
     ).split(",")[0]
-    return forwarded.strip() or (request.client.host if request.client else "unknown")
+    return forwarded.strip() or peer
 
 
 def client_hash(secret: bytes, address: str) -> str:
@@ -60,11 +69,13 @@ def build_beacon(settings: Settings) -> Beacon:
         from openai import OpenAI
 
         ledger = Ledger(user_agent=settings.sec_user_agent, cache_dir=settings.sec_cache_dir)
+        page_client = httpx.Client(headers={"User-Agent": "MapleBeacon/0.1 (source verification)"})
         generator = InsightGenerator(
             OpenAI(),
             model=settings.openai_model,
             web_search_tool=settings.openai_web_search_tool,
             ledger=ledger if ledger.enabled else None,
+            fetch_page=lambda url: fetch_page_text(url, client=page_client),
         )
     return Beacon(
         store=Store(settings.database_path),
@@ -78,16 +89,23 @@ def build_beacon(settings: Settings) -> Beacon:
     )
 
 
-def create_app(beacon: Beacon | None = None, *, secret: bytes | None = None) -> FastAPI:
+def create_app(
+    beacon: Beacon | None = None,
+    *,
+    secret: bytes | None = None,
+    trusted_proxies: frozenset[str] = frozenset({"testclient", "127.0.0.1", "::1"}),
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         if beacon is None:
             settings = Settings.from_environment()
             app.state.beacon = build_beacon(settings)
             app.state.secret = _client_secret(settings.database_path.parent)
+            app.state.trusted_proxies = settings.trusted_proxies
         else:
             app.state.beacon = beacon
             app.state.secret = secret or b"test-secret"
+            app.state.trusted_proxies = trusted_proxies
         yield
         if beacon is None:
             app.state.beacon.store.close()
@@ -137,15 +155,18 @@ def create_app(beacon: Beacon | None = None, *, secret: bytes | None = None) -> 
                 detail="This entry groups many recipients, so it has no summary.",
             )
 
-        outcome = service.request(
+        outcome, token = service.request(
             recipient_id,
             origin="visitor",
-            client_hash=client_hash(request.app.state.secret, client_address(request)),
+            client_hash=client_hash(
+                request.app.state.secret,
+                client_address(request, request.app.state.trusted_proxies),
+            ),
         )
         if outcome in LIMIT_MESSAGES:
             raise HTTPException(status_code=429, detail=LIMIT_MESSAGES[outcome])
-        if outcome == "started":
-            background.add_task(service.run, recipient_id, profile)
+        if outcome == "started" and token is not None:
+            background.add_task(service.run, recipient_id, profile, token)
         return JSONResponse(
             service.describe(recipient_id),
             status_code=202 if outcome == "started" else 200,

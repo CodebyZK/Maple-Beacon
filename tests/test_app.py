@@ -46,10 +46,11 @@ def test_per_client_daily_limit(make_beacon) -> None:
 
 def test_global_daily_limit_ignores_batch_runs(make_beacon) -> None:
     beacon, _ = make_beacon(visitor_daily=1)
-    assert beacon.request("rec-person", origin="batch", client_hash=None, limit=5) == "started"
+    outcome, token = beacon.request("rec-person", origin="batch", client_hash=None, limit=5)
+    assert outcome == "started"
     with _client(beacon) as client:
         allowed = client.post("/v1/insights/rec-org", headers={"CF-Connecting-IP": "1.1.1.1"})
-        beacon.store.fail("rec-person", "reset for test")
+        beacon.store.fail("rec-person", "reset for test", token=token)
         blocked = client.post("/v1/insights/rec-person", headers={"CF-Connecting-IP": "4.4.4.4"})
 
     assert allowed.status_code == 202
@@ -143,12 +144,50 @@ def test_client_hash_rotates_secretly() -> None:
     assert "1.1.1.1" not in client_hash(b"a", "1.1.1.1")
 
 
-def test_client_address_prefers_cloudflare_header() -> None:
+def _request(peer: str):
+    class Client:
+        host = peer
+
     class Request:
         headers = {"cf-connecting-ip": "9.9.9.9", "x-forwarded-for": "8.8.8.8, 7.7.7.7"}
-        client = None
+        client = Client()
 
-    assert client_address(Request()) == "9.9.9.9"
+    return Request()
+
+
+def test_client_address_trusts_headers_only_from_the_local_proxy() -> None:
+    trusted = frozenset({"127.0.0.1"})
+
+    assert client_address(_request("127.0.0.1"), trusted) == "9.9.9.9"
+    assert client_address(_request("203.0.113.5"), trusted) == "203.0.113.5"
+
+
+def test_spoofed_headers_from_untrusted_peers_share_one_limit(make_beacon) -> None:
+    beacon, _ = make_beacon(per_client_daily=1, outputs=lambda: model_output())
+    with TestClient(create_app(beacon, trusted_proxies=frozenset({"127.0.0.1"}))) as client:
+        first = client.post("/v1/insights/rec-org", headers={"CF-Connecting-IP": "1.1.1.1"})
+        second = client.post("/v1/insights/rec-person", headers={"CF-Connecting-IP": "2.2.2.2"})
+
+    assert first.status_code == 202
+    assert second.status_code == 429
+
+
+def test_timed_out_run_cannot_overwrite_a_newer_run(make_beacon) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    beacon, _ = make_beacon()
+    _, old_token = beacon.request("rec-org", origin="batch", client_hash=None, limit=5)
+    stale = (datetime.now(UTC) - timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+    with beacon.store._transaction() as connection:  # noqa: SLF001
+        connection.execute("UPDATE insights SET started_at = ? WHERE recipient_id = 'rec-org'", (stale,))
+    old_token = stale
+    outcome, new_token = beacon.request("rec-org", origin="batch", client_hash=None, limit=5)
+    assert outcome == "started"
+
+    beacon.store.complete("rec-org", {"summary": "old run"}, token=old_token, model="m", prompt_version="x", dataset_version=None)
+    assert beacon.store.get("rec-org").status == "pending"
+    beacon.store.complete("rec-org", {"summary": "new run"}, token=new_token, model="m", prompt_version="x", dataset_version=None)
+    assert beacon.store.get("rec-org").payload == {"summary": "new run"}
 
 
 def test_aggregate_placeholder_is_refused_without_using_quota(make_beacon) -> None:

@@ -100,12 +100,15 @@ class Beacon:
         origin: str,
         client_hash: str | None,
         limit: int | None = None,
-    ) -> str:
-        """Claim a generation. Returns ``fresh`` when the cache already answers."""
+    ) -> tuple[str, str | None]:
+        """Claim a generation: ``(outcome, token)``.
+
+        The outcome is ``fresh`` when the cache already answers.
+        """
         if self.generator is None:
-            return "disabled"
+            return "disabled", None
         if self.is_fresh(self.store.get(recipient_id)):
-            return "fresh"
+            return "fresh", None
         return self.store.try_start(
             recipient_id,
             origin=origin,
@@ -114,20 +117,21 @@ class Beacon:
             client_limit=self._limits.per_client_daily if origin == "visitor" else None,
         )
 
-    def run(self, recipient_id: str, profile: dict[str, Any]) -> None:
+    def run(self, recipient_id: str, profile: dict[str, Any], token: str) -> None:
         """Generate and store an insight for a claimed recipient."""
         assert self.generator is not None
         try:
             payload = self.generator.generate(profile)
         except Exception as error:  # noqa: BLE001 - record any failure
             LOGGER.exception("Insight generation failed for %s", recipient_id)
-            self.store.fail(recipient_id, f"{type(error).__name__}: {error}")
+            self.store.fail(recipient_id, f"{type(error).__name__}: {error}", token=token)
             return
         payload["recipient_name"] = profile["name"]
         payload["is_person"] = bool(profile["isPerson"])
         self.store.complete(
             recipient_id,
             payload,
+            token=token,
             model=self.generator.model,
             prompt_version=PROMPT_VERSION,
             dataset_version=str(profile.get("dataset", {}).get("retrievedAt") or ""),

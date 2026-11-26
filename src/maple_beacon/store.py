@@ -111,11 +111,13 @@ class Store:
         client_hash: str | None,
         global_limit: int,
         client_limit: int | None,
-    ) -> str:
+    ) -> tuple[str, str | None]:
         """Atomically claim a generation slot.
 
-        Returns ``started``, ``in_progress``, ``global_limit`` or
-        ``client_limit``. Limits count generations of the same ``origin``
+        Returns ``(outcome, token)``. The outcome is ``started``,
+        ``in_progress``, ``global_limit`` or ``client_limit``; the token is set
+        only when started and must be passed to ``complete`` or ``fail``, so a
+        run that outlived its claim cannot overwrite a newer run's result. Limits count generations of the same ``origin``
         started in the current UTC day, so a batch run cannot use up the
         visitors' daily allowance.
         """
@@ -131,13 +133,13 @@ class Store:
                 and existing["status"] == "pending"
                 and now - _parse(existing["started_at"]) <= PENDING_TIMEOUT
             ):
-                return "in_progress"
+                return "in_progress", None
             total_today = connection.execute(
                 "SELECT count(*) FROM generations WHERE created_at >= ? AND origin = ?",
                 (day_start, origin),
             ).fetchone()[0]
             if total_today >= global_limit:
-                return "global_limit"
+                return "global_limit", None
             if client_limit is not None and client_hash is not None:
                 client_today = connection.execute(
                     "SELECT count(*) FROM generations "
@@ -145,7 +147,7 @@ class Store:
                     (day_start, client_hash),
                 ).fetchone()[0]
                 if client_today >= client_limit:
-                    return "client_limit"
+                    return "client_limit", None
             connection.execute(
                 "INSERT INTO generations (recipient_id, client_hash, origin, created_at) "
                 "VALUES (?, ?, ?, ?)",
@@ -158,13 +160,14 @@ class Store:
                 "started_at = excluded.started_at, error = NULL",
                 (recipient_id, _iso(now)),
             )
-        return "started"
+        return "started", _iso(now)
 
     def complete(
         self,
         recipient_id: str,
         payload: dict[str, Any],
         *,
+        token: str,
         model: str,
         prompt_version: str,
         dataset_version: str | None,
@@ -173,7 +176,7 @@ class Store:
             connection.execute(
                 "UPDATE insights SET status = 'ready', payload = ?, error = NULL, "
                 "model = ?, prompt_version = ?, dataset_version = ?, completed_at = ? "
-                "WHERE recipient_id = ?",
+                "WHERE recipient_id = ? AND status = 'pending' AND started_at = ?",
                 (
                     json.dumps(payload, ensure_ascii=False, sort_keys=True),
                     model,
@@ -181,17 +184,19 @@ class Store:
                     dataset_version,
                     _iso(_now()),
                     recipient_id,
+                    token,
                 ),
             )
 
-    def fail(self, recipient_id: str, error: str) -> None:
+    def fail(self, recipient_id: str, error: str, *, token: str) -> None:
         """Mark a failed generation, keeping any earlier ready payload."""
         with self._transaction() as connection:
             connection.execute(
                 "UPDATE insights SET "
                 "status = CASE WHEN payload IS NULL THEN 'failed' ELSE 'ready' END, "
-                "error = ?, completed_at = ? WHERE recipient_id = ?",
-                (error[:500], _iso(_now()), recipient_id),
+                "error = ?, completed_at = ? "
+                "WHERE recipient_id = ? AND status = 'pending' AND started_at = ?",
+                (error[:500], _iso(_now()), recipient_id, token),
             )
 
     def generations_today(self, origin: str = "visitor") -> int:

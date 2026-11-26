@@ -19,6 +19,17 @@ from typing import Any, Protocol
 from urllib.parse import urlparse
 
 from maple_beacon.ledger import Ledger
+from maple_beacon.verify import (
+    PageFetcher,
+    names_match,
+    summary_within_person_limits,
+    verify_person,
+)
+
+UNVERIFIED_PERSON_EVIDENCE = (
+    "No cited page could be verified to name this person together with their "
+    "location or institution, so no web summary is shown."
+)
 
 PERSON_CATEGORIES = (
     "student",
@@ -320,7 +331,7 @@ def apply_rules(raw: dict[str, Any], *, is_person: bool) -> dict[str, Any]:
     result["financial_highlights"] = [
         item
         for item in result.get("financial_highlights", [])
-        if str(item.get("source_url", "")).startswith(("https://", "http://"))
+        if str(item.get("source_url", "")).strip() in known_urls
     ]
 
     if is_person:
@@ -362,15 +373,49 @@ class InsightGenerator:
         model: str,
         web_search_tool: str,
         ledger: Ledger | None,
+        fetch_page: PageFetcher | None = None,
     ) -> None:
         self._client = client
         self._model = model
         self._web_search_tool = web_search_tool
         self._ledger = ledger
+        # Without a fetcher, person summaries cannot be verified and are
+        # never published (fail closed).
+        self._fetch_page = fetch_page
 
     @property
     def model(self) -> str:
         return self._model
+
+    def _verify_person(self, result: dict[str, Any], profile: dict[str, Any]) -> None:
+        """Keep a person's summary only if Beacon itself verified a cited page."""
+        verified_url = None
+        if (
+            result["identity_confirmed"]
+            and result["summary"]
+            and summary_within_person_limits(result["summary"])
+            and self._fetch_page is not None
+        ):
+            candidates = result["summary_source_urls"] or [
+                source["url"] for source in result["sources"]
+            ]
+            verified_url = verify_person(profile, candidates, self._fetch_page)
+        if verified_url is None:
+            result.update(
+                identity_confirmed=False,
+                identity_evidence=UNVERIFIED_PERSON_EVIDENCE,
+                summary="",
+                summary_source_urls=[],
+                sources=[],
+            )
+            return
+        supporting = set(result["summary_source_urls"]) | {verified_url}
+        result["sources"] = [
+            source for source in result["sources"] if source["url"] in supporting
+        ]
+        result["summary_source_urls"] = [
+            source["url"] for source in result["sources"]
+        ]
 
     def generate(self, profile: dict[str, Any]) -> dict[str, Any]:
         response = self._client.responses.create(
@@ -390,14 +435,25 @@ class InsightGenerator:
         raw = json.loads(response.output_text)
         raw["sources"] = [*raw.get("sources", []), *_citations(response)]
         result = apply_rules(raw, is_person=bool(profile["isPerson"]))
+        if profile["isPerson"]:
+            self._verify_person(result, profile)
 
         result["structured_financials"] = None
         company = result["public_company"]
         if self._ledger is not None and company["is_public"] and company["ticker"]:
             try:
-                result["structured_financials"] = self._ledger.financials(company["ticker"])
+                financials = self._ledger.financials(company["ticker"])
             except Exception as error:  # noqa: BLE001 - financials are optional
+                financials = None
                 result["caveats"].append(f"Structured financials unavailable: {error}")
+            if financials and names_match(str(profile["name"]), financials["companyName"]):
+                result["structured_financials"] = financials
+            elif financials:
+                result["caveats"].append(
+                    f"SEC filings for ticker {company['ticker']} belong to "
+                    f"{financials['companyName']}, which does not clearly match this "
+                    "recipient, so its figures are not shown."
+                )
 
         usage = getattr(response, "usage", None)
         result["usage"] = {

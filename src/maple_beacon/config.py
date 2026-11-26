@@ -8,7 +8,7 @@ from pathlib import Path
 
 # Bump when the prompt or output rules change, so cached insights made under
 # older rules can be identified and regenerated.
-PROMPT_VERSION = "4"
+PROMPT_VERSION = "5"
 
 
 def _int(name: str, default: int) -> int:
@@ -27,6 +27,7 @@ class Settings:
     insight_max_age_days: int
     sec_user_agent: str | None
     sec_cache_dir: Path
+    trusted_proxies: frozenset[str]
 
     @classmethod
     def from_environment(cls) -> Settings:
@@ -50,5 +51,13 @@ class Settings:
             sec_user_agent=os.environ.get("BEACON_SEC_USER_AGENT") or None,
             sec_cache_dir=Path(
                 os.environ.get("BEACON_SEC_CACHE_DIR", str(data_dir / "sec-cache"))
+            ),
+            # Only these peers may set visitor IP headers (Nginx on loopback).
+            trusted_proxies=frozenset(
+                item.strip()
+                for item in os.environ.get(
+                    "BEACON_TRUSTED_PROXIES", "127.0.0.1,::1"
+                ).split(",")
+                if item.strip()
             ),
         )

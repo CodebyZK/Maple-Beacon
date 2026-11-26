@@ -22,15 +22,22 @@ Current milestone: `v0.1.0`
 The prompt asks for these rules, and `insight.apply_rules` enforces them on
 every response, whatever the model returns:
 
-- **Individuals** get a web summary only when the model confirms that a cited
-  source matches their name, their city or province, and the funded
-  activity. Otherwise the summary and sources are removed, and only the
-  estimated category and grant-based insights remain.
+- **Individuals** get a web summary only when Beacon itself verifies it: it
+  fetches the cited pages (https, public addresses only, at most 1.5 MB,
+  redirects checked) and requires the person's full name together with their
+  city, province or institution on the same page. The summary must be at
+  most two sentences and may state only their role, institution and field.
+  The model's own "confirmed" is never enough. Anything unverified fails
+  closed: no summary and no sources, only the estimated category and
+  grant-based insights.
 - Individuals never get company or financial data. Their business number is
   never sent to the model (for people it belongs to their institution).
 - **Organizations** never get a person category. Without sources, identity,
   ticker and financial claims are dropped.
-- Financial highlights without a source URL are dropped.
+- Financial highlights must cite one of the listed sources. SEC figures are
+  attached only when the SEC company name matches the recipient.
+- Each generation holds a claim token; a run that outlives its claim cannot
+  overwrite a newer run's result.
 - Every insight carries a label saying it is AI-generated and may be wrong.
 
 Batch pre-generation skips individuals unless `--include-people` is passed.
@@ -87,7 +94,8 @@ Reports whether generation is enabled and today's visitor generation count.
 - `BEACON_PER_CLIENT_DAILY_LIMIT` caps generations per visitor per day.
   Visitors are identified by a salted, daily-rotating hash of the IP address
   from Cloudflare's `CF-Connecting-IP` header. Raw IP addresses are never
-  stored.
+  stored. Forwarded headers are believed only from `BEACON_TRUSTED_PROXIES`
+  (default `127.0.0.1,::1`, the local Nginx).
 - Batch runs have their own cap (`--max-new`) and do not use up visitors'
   allowance.
 
@@ -141,7 +149,15 @@ WantedBy=multi-user.target
 
 Run one worker: the cache lock and rate limits live in one SQLite database.
 
-Add to the Atlas Nginx server block, before `location /api/`:
+Make the Atlas Nginx server listen on loopback only, so traffic can arrive
+only through the Cloudflare Tunnel (which sets `CF-Connecting-IP` itself) and
+nobody on the network can reach Nginx directly with a forged header:
+
+```nginx
+listen 127.0.0.1:80;
+```
+
+Then add to the same server block, before `location /api/`:
 
 ```nginx
 location /api/beacon/ {

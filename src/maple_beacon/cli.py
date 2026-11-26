@@ -45,20 +45,20 @@ def main(argv: list[str] | None = None) -> int:
         recipient_id = item["recipientId"]
         if item.get("isAggregate"):
             continue
-        outcome = beacon.request(
+        outcome, token = beacon.request(
             recipient_id, origin="batch", client_hash=None, limit=args.max_new
         )
-        if outcome != "started":
+        if outcome != "started" or token is None:
             LOGGER.info("%s: %s (%s)", item["name"], outcome, recipient_id)
             if outcome == "global_limit":
                 break
             continue
         profile = beacon.profile(recipient_id)
         if profile is None:
-            beacon.store.fail(recipient_id, "recipient not found")
+            beacon.store.fail(recipient_id, "recipient not found", token=token)
             continue
         LOGGER.info("Generating %s (%s)", item["name"], recipient_id)
-        beacon.run(recipient_id, profile)
+        beacon.run(recipient_id, profile, token)
         generated += 1
     LOGGER.info("Generated %s new insights", generated)
     beacon.store.close()
