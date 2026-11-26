@@ -139,8 +139,8 @@ Rules:
    FACTS (for example "The program funds clean-technology manufacturing, which
    matches the company's battery plant"). Say "likely" where it is inference.
    Each basis names the FACT or source it rests on.
-3. If the recipient is an ORGANIZATION: write a 3-5 sentence summary of what
-   it is and does. Set identity_confirmed to true only if a cited source
+3. If the recipient is an ORGANIZATION: write a 2-3 sentence summary (at most
+   70 words) of what it is and does. Set identity_confirmed to true only if a cited source
    clearly refers to this organization. person_category.category must be
    "not_applicable" with confidence 0. If it is publicly traded, set
    public_company with its primary ticker and exchange; otherwise is_public
@@ -176,13 +176,23 @@ Rules:
    inline citations. Put every URL in sources instead.
 9. Readers never see the word FACTS. When referring to it, say "the
    Government of Canada data".
+10. Be brief: at most 3 funding_insights (each under 30 words, basis under 15
+    words), at most 4 sources (notes under 20 words), at most 2 caveats, and
+    at most 3 financial_highlights. One web search is usually enough.
 """
+
+# Hard limits applied after the model answers, so a long answer cannot
+# inflate what is stored or shown.
+MAX_INSIGHTS = 3
+MAX_SOURCES = 4
+MAX_CAVEATS = 2
+MAX_HIGHLIGHTS = 3
 
 
 # Facts sent per request: enough to explain the funding, small enough to keep
 # prompts short.
 FACT_AGREEMENTS = 5
-FACT_DESCRIPTION_CHARS = 160
+FACT_DESCRIPTION_CHARS = 120
 
 
 class ResponsesClient(Protocol):
@@ -368,7 +378,26 @@ def apply_rules(raw: dict[str, Any], *, is_person: bool) -> dict[str, Any]:
             result["financial_highlights"] = []
         if not result["public_company"]["is_public"]:
             result["public_company"].update(ticker="", exchange="", confidence=0)
+    _apply_length_limits(result)
     return result
+
+
+def _apply_length_limits(result: dict[str, Any]) -> None:
+    """Keep stored answers short whatever the model returned.
+
+    Sources that support the summary are kept first; highlights stay only if
+    their source survives the cut.
+    """
+    result["funding_insights"] = result["funding_insights"][:MAX_INSIGHTS]
+    result["caveats"] = result["caveats"][:MAX_CAVEATS]
+    summary_urls = set(result["summary_source_urls"])
+    ordered = sorted(result["sources"], key=lambda source: source["url"] not in summary_urls)
+    result["sources"] = ordered[:MAX_SOURCES]
+    kept = {source["url"] for source in result["sources"]}
+    result["summary_source_urls"] = [url for url in result["summary_source_urls"] if url in kept]
+    result["financial_highlights"] = [
+        item for item in result["financial_highlights"] if item["source_url"].strip() in kept
+    ][:MAX_HIGHLIGHTS]
 
 
 class InsightGenerator:
@@ -382,7 +411,7 @@ class InsightGenerator:
         fetch_page: PageFetcher | None = None,
         search_context: str = "low",
         reasoning_effort: str = "low",
-        max_output_tokens: int = 3000,
+        max_output_tokens: int = 1600,
         max_searches: int = 2,
     ) -> None:
         self._max_searches = max_searches
