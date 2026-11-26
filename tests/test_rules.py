@@ -85,7 +85,7 @@ def test_generator_sends_facts_and_merges_citations() -> None:
     assert call["model"] == "m"
     assert call["tools"] == [{"type": "web_search", "search_context_size": "low"}]
     assert call["reasoning"] == {"effort": "low"}
-    assert call["max_output_tokens"] == 3000
+    assert call["max_output_tokens"] == 1600
     assert call["max_tool_calls"] == 2
     assert call["text"]["format"]["strict"] is True
     assert "Strategic Innovation Fund" in call["input"]
@@ -208,3 +208,29 @@ def test_incomplete_response_is_a_clear_failure() -> None:
 
     with pytest.raises(RuntimeError, match="max_output_tokens"):
         generator.generate(ORG_PROFILE)
+
+
+def test_long_answers_are_trimmed_keeping_summary_sources() -> None:
+    sources = [
+        {"title": f"Page {index}", "url": f"https://site{index}.example/p", "publisher": "", "note": ""}
+        for index in range(7)
+    ]
+    raw = model_output(
+        funding_insights=[{"insight": f"Reason {index}", "basis": "Program"} for index in range(6)],
+        caveats=["one", "two", "three"],
+        sources=sources,
+        summary_source_urls=["https://site6.example/p"],
+        financial_highlights=[
+            {"label": "Revenue", "value": "$1B", "period": "2024", "source_url": "https://site6.example/p"},
+            {"label": "Staff", "value": "900", "period": "2024", "source_url": "https://site5.example/p"},
+        ],
+    )
+
+    result = apply_rules(raw, is_person=False)
+
+    assert len(result["funding_insights"]) == 3
+    assert result["caveats"] == ["one", "two"]
+    assert len(result["sources"]) == 4
+    assert result["sources"][0]["url"] == "https://site6.example/p"
+    assert result["summary_source_urls"] == ["https://site6.example/p"]
+    assert [item["label"] for item in result["financial_highlights"]] == ["Revenue"]

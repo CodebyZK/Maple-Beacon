@@ -8,7 +8,7 @@ from pathlib import Path
 
 # Bump when the prompt or output rules change, so cached insights made under
 # older rules can be identified and regenerated.
-PROMPT_VERSION = "5"
+PROMPT_VERSION = "6"
 
 
 def _int(name: str, default: int) -> int:
@@ -52,7 +52,7 @@ class Settings:
             # effort sends no reasoning setting (for models without one).
             openai_search_context=os.environ.get("BEACON_OPENAI_SEARCH_CONTEXT", "low"),
             openai_reasoning_effort=os.environ.get("BEACON_OPENAI_REASONING_EFFORT", "low"),
-            openai_max_output_tokens=_int("BEACON_OPENAI_MAX_OUTPUT_TOKENS", 3000),
+            openai_max_output_tokens=_int("BEACON_OPENAI_MAX_OUTPUT_TOKENS", 1600),
             # Each web search adds thousands of input tokens; 0 means no cap.
             openai_max_searches=_int("BEACON_OPENAI_MAX_SEARCHES", 2),
             daily_generation_limit=_int("BEACON_DAILY_GENERATION_LIMIT", 50),
