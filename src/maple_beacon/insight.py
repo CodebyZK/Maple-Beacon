@@ -179,6 +179,12 @@ Rules:
 """
 
 
+# Facts sent per request: enough to explain the funding, small enough to keep
+# prompts short.
+FACT_AGREEMENTS = 5
+FACT_DESCRIPTION_CHARS = 160
+
+
 class ResponsesClient(Protocol):
     """The subset of ``openai.OpenAI`` that Beacon uses."""
 
@@ -228,10 +234,10 @@ def facts_for_prompt(profile: dict[str, Any]) -> str:
                 + "; ".join(f"{item['name']} ({_money(item['value'])})" for item in items)
             )
     lines.append("Largest agreements:")
-    for agreement in profile.get("largestAgreements", [])[:8]:
+    for agreement in profile.get("largestAgreements", [])[:FACT_AGREEMENTS]:
         description = (agreement.get("description") or "").strip()
-        if len(description) > 300:
-            description = description[:297] + "..."
+        if len(description) > FACT_DESCRIPTION_CHARS:
+            description = description[: FACT_DESCRIPTION_CHARS - 3] + "..."
         lines.append(
             f"- {_money(agreement['agreement_value'])}, "
             f"{agreement.get('agreement_start_date') or 'undated'}: "
@@ -374,7 +380,15 @@ class InsightGenerator:
         web_search_tool: str,
         ledger: Ledger | None,
         fetch_page: PageFetcher | None = None,
+        search_context: str = "low",
+        reasoning_effort: str = "low",
+        max_output_tokens: int = 3000,
+        max_searches: int = 2,
     ) -> None:
+        self._max_searches = max_searches
+        self._search_context = search_context
+        self._reasoning_effort = reasoning_effort
+        self._max_output_tokens = max_output_tokens
         self._client = client
         self._model = model
         self._web_search_tool = web_search_tool
@@ -418,11 +432,21 @@ class InsightGenerator:
         ]
 
     def generate(self, profile: dict[str, Any]) -> dict[str, Any]:
+        tool: dict[str, Any] = {"type": self._web_search_tool}
+        if self._search_context:
+            tool["search_context_size"] = self._search_context
+        options: dict[str, Any] = {"max_output_tokens": self._max_output_tokens}
+        if self._max_searches > 0:
+            options["max_tool_calls"] = self._max_searches
+        if self._reasoning_effort:
+            options["reasoning"] = {"effort": self._reasoning_effort}
+        # The fixed instructions come first so OpenAI's prompt caching can
+        # reuse them across recipients.
         response = self._client.responses.create(
             model=self._model,
             instructions=INSTRUCTIONS,
             input=f"FACTS\n{facts_for_prompt(profile)}",
-            tools=[{"type": self._web_search_tool}],
+            tools=[tool],
             text={
                 "format": {
                     "type": "json_schema",
@@ -431,7 +455,13 @@ class InsightGenerator:
                     "strict": True,
                 }
             },
+            **options,
         )
+        if getattr(response, "status", "completed") == "incomplete":
+            raise RuntimeError(
+                "OpenAI stopped before finishing (max_output_tokens reached); "
+                "raise BEACON_OPENAI_MAX_OUTPUT_TOKENS"
+            )
         raw = json.loads(response.output_text)
         raw["sources"] = [*raw.get("sources", []), *_citations(response)]
         result = apply_rules(raw, is_person=bool(profile["isPerson"]))
@@ -456,8 +486,15 @@ class InsightGenerator:
                 )
 
         usage = getattr(response, "usage", None)
+        input_details = getattr(usage, "input_tokens_details", None)
         result["usage"] = {
             "input_tokens": getattr(usage, "input_tokens", None),
+            "cached_input_tokens": getattr(input_details, "cached_tokens", None),
             "output_tokens": getattr(usage, "output_tokens", None),
+            "web_searches": sum(
+                1
+                for item in getattr(response, "output", None) or []
+                if getattr(item, "type", "") == "web_search_call"
+            ),
         }
         return result

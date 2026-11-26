@@ -83,7 +83,10 @@ def test_generator_sends_facts_and_merges_citations() -> None:
 
     call = fake.responses.calls[0]
     assert call["model"] == "m"
-    assert call["tools"] == [{"type": "web_search"}]
+    assert call["tools"] == [{"type": "web_search", "search_context_size": "low"}]
+    assert call["reasoning"] == {"effort": "low"}
+    assert call["max_output_tokens"] == 3000
+    assert call["max_tool_calls"] == 2
     assert call["text"]["format"]["strict"] is True
     assert "Strategic Innovation Fund" in call["input"]
     assert "ORGANIZATION" in call["input"]
@@ -91,7 +94,8 @@ def test_generator_sends_facts_and_merges_citations() -> None:
         "https://example.com/about",
         "https://news.example/item",
     }
-    assert result["usage"] == {"input_tokens": 100, "output_tokens": 50}
+    assert result["usage"]["input_tokens"] == 100
+    assert result["usage"]["output_tokens"] == 50
 
 
 def test_person_facts_include_affiliation_but_no_business_number() -> None:
@@ -160,3 +164,47 @@ def test_prompt_label_for_government_data_is_not_shown() -> None:
         "The Government of Canada data list Toronto, while the Government of Canada data also name Windsor."
     )
     assert result["caveats"] == ["Per the Government of Canada data, two agreements."]
+
+
+
+def test_cost_settings_can_be_turned_off_and_facts_are_trimmed() -> None:
+    fake = FakeOpenAI([model_output()])
+    generator = InsightGenerator(
+        fake, model="m", web_search_tool="web_search", ledger=None,
+        search_context="", reasoning_effort="", max_output_tokens=1500, max_searches=0,
+    )
+    profile = {
+        **ORG_PROFILE,
+        "largestAgreements": [
+            {**ORG_PROFILE["largestAgreements"][0], "agreement_title": f"Project {index}", "description": "x" * 500}
+            for index in range(8)
+        ],
+    }
+
+    generator.generate(profile)
+
+    call = fake.responses.calls[0]
+    assert call["tools"] == [{"type": "web_search"}]
+    assert "reasoning" not in call
+    assert "max_tool_calls" not in call
+    assert call["max_output_tokens"] == 1500
+    assert "Project 4" in call["input"] and "Project 5" not in call["input"]
+    assert "x" * 200 not in call["input"]
+
+
+def test_incomplete_response_is_a_clear_failure() -> None:
+    import pytest
+
+    fake = FakeOpenAI([model_output()])
+    original = fake.responses.create
+
+    def incomplete(**kwargs):
+        response = original(**kwargs)
+        response.status = "incomplete"
+        return response
+
+    fake.responses.create = incomplete
+    generator = InsightGenerator(fake, model="m", web_search_tool="web_search", ledger=None)
+
+    with pytest.raises(RuntimeError, match="max_output_tokens"):
+        generator.generate(ORG_PROFILE)

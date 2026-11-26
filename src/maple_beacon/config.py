@@ -22,6 +22,10 @@ class Settings:
     database_path: Path
     openai_model: str
     openai_web_search_tool: str
+    openai_search_context: str
+    openai_reasoning_effort: str
+    openai_max_output_tokens: int
+    openai_max_searches: int
     daily_generation_limit: int
     per_client_daily_limit: int
     insight_max_age_days: int
@@ -43,6 +47,14 @@ class Settings:
             openai_web_search_tool=os.environ.get(
                 "BEACON_OPENAI_WEB_SEARCH_TOOL", "web_search"
             ),
+            # Cost controls. Web search results are most of the input tokens;
+            # "low" context returns less of each page. An empty reasoning
+            # effort sends no reasoning setting (for models without one).
+            openai_search_context=os.environ.get("BEACON_OPENAI_SEARCH_CONTEXT", "low"),
+            openai_reasoning_effort=os.environ.get("BEACON_OPENAI_REASONING_EFFORT", "low"),
+            openai_max_output_tokens=_int("BEACON_OPENAI_MAX_OUTPUT_TOKENS", 3000),
+            # Each web search adds thousands of input tokens; 0 means no cap.
+            openai_max_searches=_int("BEACON_OPENAI_MAX_SEARCHES", 2),
             daily_generation_limit=_int("BEACON_DAILY_GENERATION_LIMIT", 50),
             per_client_daily_limit=_int("BEACON_PER_CLIENT_DAILY_LIMIT", 3),
             insight_max_age_days=_int("BEACON_INSIGHT_MAX_AGE_DAYS", 180),
