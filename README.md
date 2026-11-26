@@ -149,18 +149,17 @@ WantedBy=multi-user.target
 
 Run one worker: the cache lock and rate limits live in one SQLite database.
 
-Make the Atlas Nginx server listen on loopback only, so traffic can arrive
-only through the Cloudflare Tunnel (which sets `CF-Connecting-IP` itself) and
-nobody on the network can reach Nginx directly with a forged header:
-
-```nginx
-listen 127.0.0.1:80;
-```
-
-Then add to the same server block, before `location /api/`:
+Add to the Atlas Nginx server block, before `location /api/`. The
+`allow`/`deny` lines accept only connections from the Cloudflare Tunnel on the
+same host (which sets `CF-Connecting-IP` itself), so nobody on the network
+can reach Beacon directly with a forged visitor header. Other sites sharing
+Nginx are unaffected:
 
 ```nginx
 location /api/beacon/ {
+    allow 127.0.0.1;
+    allow ::1;
+    deny all;
     proxy_pass http://127.0.0.1:8100/;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
