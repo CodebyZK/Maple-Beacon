@@ -14,7 +14,9 @@ even when the model ignores the prompt:
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Protocol
+from urllib.parse import urlparse
 
 from maple_beacon.ledger import Ledger
 
@@ -32,8 +34,13 @@ _STRING = {"type": "string"}
 _SOURCE = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["title", "url"],
-    "properties": {"title": _STRING, "url": _STRING},
+    "required": ["title", "url", "publisher", "note"],
+    "properties": {
+        "title": _STRING,
+        "url": _STRING,
+        "publisher": _STRING,
+        "note": _STRING,
+    },
 }
 
 OUTPUT_SCHEMA: dict[str, Any] = {
@@ -43,6 +50,7 @@ OUTPUT_SCHEMA: dict[str, Any] = {
         "identity_confirmed",
         "identity_evidence",
         "summary",
+        "summary_source_urls",
         "funding_insights",
         "person_category",
         "public_company",
@@ -54,6 +62,7 @@ OUTPUT_SCHEMA: dict[str, Any] = {
         "identity_confirmed": {"type": "boolean"},
         "identity_evidence": _STRING,
         "summary": _STRING,
+        "summary_source_urls": {"type": "array", "items": _STRING},
         "funding_insights": {
             "type": "array",
             "items": {
@@ -129,10 +138,15 @@ Rules:
 4. If the recipient is a PERSON: they are probably a private individual.
    Set identity_confirmed to true ONLY if a cited source matches their name
    AND their city or province AND the funded activity (for example the same
-   research field or business). If confirmed, the summary may describe only
-   their public professional role, in 1-3 sentences. If not confirmed, the
-   summary must be an empty string and sources must be empty. Never include
-   private details (home address, family, health, age, contact details).
+   research field or business). If confirmed, the summary may state only
+   their public professional role, institution and field, in 1-2 sentences,
+   referring to them by the name in FACTS. If not confirmed, the summary must
+   be an empty string and sources must be empty.
+   For a person, never name or describe any other individual (supervisors,
+   colleagues, family, co-founders), and never include nicknames, preferred
+   names, photos, home address, contact details, age, health, family,
+   education history beyond the funded program, or social media. Apply the
+   same limits to identity_evidence, funding_insights and caveats.
    Always estimate person_category from the FACTS (programs, departments,
    affiliation) with an honest confidence from 0 to 100 and one sentence of
    reasoning. public_company.is_public must be false and
@@ -141,6 +155,16 @@ Rules:
    matched.
 6. caveats list important limitations (for example "Several organizations
    share this name").
+7. sources are the articles and pages a reader can open to check the
+   summary: each with its exact title, URL, publisher (the site or
+   organization, for example "CBC News" or "Government of Canada") and a
+   one-sentence note on what that page says. Prefer news articles, official
+   announcements and the organization's own site. summary_source_urls lists
+   the URLs from sources that support the summary.
+8. Write every text field as plain prose: no markdown, no links and no
+   inline citations. Put every URL in sources instead.
+9. Readers never see the word FACTS. When referring to it, say "the
+   Government of Canada data".
 """
 
 
@@ -218,28 +242,79 @@ def _citations(response: Any) -> list[dict[str, str]]:
                         {
                             "title": str(getattr(annotation, "title", "") or ""),
                             "url": str(getattr(annotation, "url", "") or ""),
+                            "publisher": "",
+                            "note": "",
                         }
                     )
     return found
 
 
+def _publisher_from_url(url: str) -> str:
+    host = urlparse(url).hostname or ""
+    return host.removeprefix("www.")
+
+
 def _dedupe_sources(sources: list[dict[str, str]]) -> list[dict[str, str]]:
-    seen: set[str] = set()
-    unique = []
+    """Keep http(s) sources once each; the model's own entries come first."""
+    unique: dict[str, dict[str, str]] = {}
     for source in sources:
-        url = source.get("url", "").strip()
-        if not url.startswith(("https://", "http://")) or url in seen:
+        url = str(source.get("url", "")).strip()
+        if not url.startswith(("https://", "http://")):
             continue
-        seen.add(url)
-        unique.append({"title": source.get("title", "").strip() or url, "url": url})
-    return unique
+        entry = {
+            "title": str(source.get("title", "")).strip() or url,
+            "url": url,
+            "publisher": str(source.get("publisher", "")).strip() or _publisher_from_url(url),
+            "note": str(source.get("note", "")).strip(),
+        }
+        if url not in unique:
+            unique[url] = entry
+        elif not unique[url]["note"] and entry["note"]:
+            unique[url]["note"] = entry["note"]
+    return list(unique.values())
+
+
+_CITATION_IN_PARENTHESES = re.compile(r"\s*\(\s*\[[^\]]*\]\([^)]*\)\s*\)")
+_MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+
+
+def plain_text(value: str) -> str:
+    """Remove inline markdown links the model sometimes adds to prose.
+
+    Sources are listed separately, and Atlas renders text literally, so
+    "([site](url))" would otherwise show as raw brackets.
+    """
+    text = _CITATION_IN_PARENTHESES.sub("", value)
+    text = _MARKDOWN_LINK.sub(r"\1", text)
+    # Readers never see the prompt's internal label for the government data.
+    text = re.sub(r"\bThe FACTS\b", "The Government of Canada data", text)
+    text = re.sub(r"\b(?:the )?FACTS\b", "the Government of Canada data", text)
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
+def _clean_text_fields(result: dict[str, Any]) -> None:
+    for key in ("summary", "identity_evidence"):
+        result[key] = plain_text(result[key])
+    result["caveats"] = [plain_text(item) for item in result["caveats"]]
+    result["person_category"]["reasoning"] = plain_text(result["person_category"]["reasoning"])
+    for item in result["funding_insights"]:
+        item["insight"] = plain_text(item["insight"])
+        item["basis"] = plain_text(item["basis"])
+    for source in result.get("sources", []):
+        source["title"] = plain_text(str(source.get("title", "")))
+        source["note"] = plain_text(str(source.get("note", "")))
 
 
 def apply_rules(raw: dict[str, Any], *, is_person: bool) -> dict[str, Any]:
     """Enforce Beacon's publication rules on model output."""
     result = json.loads(json.dumps(raw))
+    _clean_text_fields(result)
     result["sources"] = _dedupe_sources(result.get("sources", []))
     category = result["person_category"]
+    known_urls = {source["url"] for source in result["sources"]}
+    result["summary_source_urls"] = [
+        url for url in dict.fromkeys(result.get("summary_source_urls", [])) if url in known_urls
+    ]
     category["confidence"] = max(0, min(100, int(category["confidence"])))
 
     result["financial_highlights"] = [
@@ -254,6 +329,7 @@ def apply_rules(raw: dict[str, Any], *, is_person: bool) -> dict[str, Any]:
         if not confirmed:
             result["summary"] = ""
             result["sources"] = []
+            result["summary_source_urls"] = []
         if category["category"] == "not_applicable":
             category.update(category="other", confidence=min(category["confidence"], 30))
         result["public_company"] = {

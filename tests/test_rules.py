@@ -100,3 +100,63 @@ def test_person_facts_include_affiliation_but_no_business_number() -> None:
     assert "PERSON" in facts
     assert "University of Example" in facts
     assert "222222223" not in facts
+
+
+def test_person_instructions_forbid_third_parties_and_personal_details() -> None:
+    from maple_beacon.insight import INSTRUCTIONS
+
+    for phrase in ("never name or describe any other individual", "nicknames", "supervisors"):
+        assert phrase in INSTRUCTIONS
+
+
+
+def test_sources_keep_publisher_and_note_and_fill_publisher_from_domain() -> None:
+    raw = model_output(
+        summary_source_urls=["https://example.com/about", "https://not-a-source.test/x"],
+        sources=[
+            {"title": "Company site", "url": "https://example.com/about", "publisher": "Northvolt", "note": "About page."},
+            {"title": "Story", "url": "https://www.cbc.ca/news/story", "publisher": "", "note": ""},
+            {"title": "Duplicate", "url": "https://example.com/about", "publisher": "", "note": "Other."},
+        ],
+    )
+
+    result = apply_rules(raw, is_person=False)
+
+    assert result["sources"] == [
+        {"title": "Company site", "url": "https://example.com/about", "publisher": "Northvolt", "note": "About page."},
+        {"title": "Story", "url": "https://www.cbc.ca/news/story", "publisher": "cbc.ca", "note": ""},
+    ]
+    assert result["summary_source_urls"] == ["https://example.com/about"]
+
+
+def test_unconfirmed_person_has_no_summary_sources() -> None:
+    result = apply_rules(model_output(identity_confirmed=False), is_person=True)
+
+    assert result["summary_source_urls"] == []
+
+
+
+def test_inline_markdown_citations_are_removed_from_text() -> None:
+    raw = model_output(
+        summary="A graduate student in psychology. ([utm.utoronto.ca](https://www.utm.utoronto.ca/x))",
+        identity_evidence="Listed by [NSERC](https://nserc.example/2512) and the university.",
+    )
+
+    result = apply_rules(raw, is_person=False)
+
+    assert result["summary"] == "A graduate student in psychology."
+    assert result["identity_evidence"] == "Listed by NSERC and the university."
+
+
+def test_prompt_label_for_government_data_is_not_shown() -> None:
+    raw = model_output(
+        summary="The FACTS list Toronto, while the FACTS also name Windsor.",
+        caveats=["Per FACTS, two agreements."],
+    )
+
+    result = apply_rules(raw, is_person=False)
+
+    assert result["summary"] == (
+        "The Government of Canada data list Toronto, while the Government of Canada data also name Windsor."
+    )
+    assert result["caveats"] == ["Per the Government of Canada data, two agreements."]

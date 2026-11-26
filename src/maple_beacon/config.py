@@ -8,7 +8,7 @@ from pathlib import Path
 
 # Bump when the prompt or output rules change, so cached insights made under
 # older rules can be identified and regenerated.
-PROMPT_VERSION = "1"
+PROMPT_VERSION = "4"
 
 
 def _int(name: str, default: int) -> int:

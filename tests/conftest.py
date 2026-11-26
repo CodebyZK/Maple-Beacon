@@ -68,7 +68,15 @@ def model_output(**overrides: Any) -> dict[str, Any]:
         "person_category": {"category": "not_applicable", "confidence": 0, "reasoning": ""},
         "public_company": {"is_public": False, "ticker": "", "exchange": "", "confidence": 0},
         "financial_highlights": [],
-        "sources": [{"title": "Company site", "url": "https://example.com/about"}],
+        "summary_source_urls": ["https://example.com/about"],
+        "sources": [
+            {
+                "title": "Company site",
+                "url": "https://example.com/about",
+                "publisher": "Northvolt",
+                "note": "Describes the company's battery plant.",
+            }
+        ],
         "caveats": [],
     }
     output.update(overrides)
